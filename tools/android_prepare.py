@@ -88,6 +88,18 @@ def download_game(version, directory):
         files.append((artifact['url'], versions / f'{version}{"-server" if side == "server" else ""}.jar', artifact['sha1']))
     for artifact in lab.client_library_artifacts(manifest):
         files.append((artifact['url'], relative(directory / 'libraries', artifact['path']), artifact['sha1']))
+    # The engine imports libraries listed by its pinned manifest; Mojang may republish the
+    # catalog manifest with different library versions, so fetch the pinned set too.
+    pinned_path = ROOT / '.local/minecraft' / version / 'manifest.json'
+    if pinned_path.is_file():
+        try:
+            seen = {str(path) for _, path, _ in files}
+            for artifact in lab.client_library_artifacts(json.loads(pinned_path.read_text())):
+                target = relative(directory / 'libraries', artifact['path'])
+                if str(target) not in seen:
+                    files.append((artifact['url'], target, artifact['sha1']))
+        except (OSError, ValueError, KeyError):
+            pass
     index = manifest['assetIndex']
     index_path = relative(directory / 'assets/indexes', f"{index['id']}.json")
     lab.download(index['url'], index_path, index['sha1'])
