@@ -61,6 +61,8 @@ struct Mixer {
     world_names: Vec<String>,
     /// The callback's cameras (position, basis, world), kept to be refilled without allocating.
     cameras: Vec<([f64; 3], Basis, u32)>,
+    /// The callback's per-source gains and steps, kept so a buffer never allocates.
+    voices: Vec<Voice>,
     limiter_peak: f32,
     /// The output device the stream was opened on (`Library.currentDeviceName`).
     #[cfg(feature = "audio")]
@@ -71,6 +73,9 @@ struct Mixer {
 }
 #[cfg(feature = "audio")]
 type DeviceProbe = (Option<String>, Option<String>, Vec<String>);
+
+/// One playing source's channel id, `[left, right, mono]` gains and sample step for a buffer.
+type Voice = (ChannelId, [f32; 3], f64);
 
 /// A camera's forward, up and right vectors.
 type Basis = ([f64; 3], [f64; 3], [f64; 3]);
@@ -213,6 +218,19 @@ fn attach(mixer: &Mutex<Mixer>, channel: ChannelId, samples: Samples, looping: b
         c.looping |= looping;
     }
 }
+/// Whether `channel` still waits for its samples: a track left, a world closed or a sound stopped
+/// while it was queued is not worth decoding (a long track is seconds of one of the phone's cores
+/// and tens of MiB).
+fn wanted(mixer: &Mutex<Mixer>, channel: ChannelId) -> bool {
+    mixer
+        .lock()
+        .map(|m| {
+            m.channels
+                .get(&channel)
+                .is_some_and(|c| c.state == State::Initial)
+        })
+        .unwrap_or(false)
+}
 /// The open output stream. A build without the `audio` feature (the server build, which must not
 /// need libasound) never has one.
 #[cfg(feature = "audio")]
@@ -262,7 +280,15 @@ pub struct Audio {
     /// milliseconds on Android, so the render thread only receives its result.
     #[cfg(feature = "audio")]
     device_probe: Option<std::sync::mpsc::Receiver<DeviceProbe>>,
+    /// When to try opening the output again after a reopen failed (`None`: nothing to retry).
+    #[cfg(feature = "audio")]
+    reopen_at: Option<std::time::Instant>,
+    /// The wait before the next retry: doubles after each failure.
+    #[cfg(feature = "audio")]
+    reopen_delay: std::time::Duration,
 }
+/// The most frames `decode` reserves up front (a corrupt header must not ask for gigabytes).
+const MAX_PRESIZE_FRAMES: usize = 64 << 20;
 fn decode(path: &Path) -> Option<(Vec<f32>, u32)> {
     use symphonia::core::{
         audio::SampleBuffer, codecs::DecoderOptions, formats::FormatOptions, io::MediaSourceStream,
@@ -287,7 +313,14 @@ fn decode(path: &Path) -> Option<(Vec<f32>, u32)> {
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .ok()?;
-    let mut mono = Vec::new();
+    // Sized from the file's length when it says: a long track (music) otherwise grows by
+    // doubling, which briefly holds twice its size (tens of MiB) while the game runs.
+    let mut mono = Vec::with_capacity(
+        track
+            .codec_params
+            .n_frames
+            .map_or(0, |n| usize::try_from(n).unwrap_or(0).min(MAX_PRESIZE_FRAMES)),
+    );
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != id {
             continue;
@@ -438,18 +471,30 @@ impl Backend for MixerBackend {
             || fs::metadata(&file).is_ok_and(|m| m.len() <= 512 * 1024);
         if !cacheable_stream {
             let mixer = self.mixer.clone();
-            std::thread::spawn(move || {
-                let samples = decode(&file).map(|(s, r)| (Arc::new(s), r));
-                attach(&mixer, channel, samples, looping);
-            });
+            let spawned = std::thread::Builder::new()
+                .name("sound stream".into())
+                .spawn(move || {
+                    // Work no frame or audio buffer waits for: behind the game's own threads.
+                    horizon_threads::behind_server();
+                    if !wanted(&mixer, channel) {
+                        return;
+                    }
+                    let samples = decode(&file).map(|(s, r)| (Arc::new(s), r));
+                    attach(&mixer, channel, samples, looping);
+                });
+            if let Err(e) = spawned {
+                // The source stays initial, as a sound that cannot load does.
+                log::warn!("Horizon: could not start a sound stream thread: {e}");
+            }
             return;
         }
-        let decoder = self.decoder.get_or_insert_with(|| {
+        if self.decoder.is_none() {
             let (send, receive) = std::sync::mpsc::channel::<Decode>();
             let (mixer, cache) = (self.mixer.clone(), self.cache.clone());
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("sound decoder".into())
                 .spawn(move || {
+                    horizon_threads::behind_server();
                     for job in receive {
                         // Queued twice before the first decode finished.
                         let cached = cache.lock().ok().and_then(|mut c| c.get(&job.key));
@@ -462,16 +507,24 @@ impl Backend for MixerBackend {
                         });
                         attach(&mixer, job.channel, samples, job.looping);
                     }
-                })
-                .expect("sound decoder thread");
-            send
-        });
-        let _ = decoder.send(Decode {
-            key,
-            file,
-            channel,
-            looping,
-        });
+                });
+            match spawned {
+                Ok(_) => self.decoder = Some(send),
+                Err(e) => {
+                    // Not fatal: this sound stays initial; the next one tries again.
+                    log::warn!("Horizon: could not start the sound decoder thread: {e}");
+                    return;
+                }
+            }
+        }
+        if let Some(decoder) = &self.decoder {
+            let _ = decoder.send(Decode {
+                key,
+                file,
+                channel,
+                looping,
+            });
+        }
     }
     /// `alSourceStop`: any state becomes stopped, an initial source too (a
     /// sound still decoding then never starts).
@@ -588,7 +641,8 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
     let shared = cameras.len() > 1;
     let dot = |a: [f64; 3], b: [f64; 3]| (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) as f32;
     // Gains and pans per source for this buffer.
-    let mut voices: Vec<(ChannelId, [f32; 3], f64)> = Vec::new();
+    let mut voices = std::mem::take(&mut mixer.voices);
+    voices.clear();
     for (id, c) in &mixer.channels {
         let Some((_, source_rate)) = &c.samples else {
             continue;
@@ -638,7 +692,7 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         voices.push((*id, [left, right, gain], step));
     }
     mixer.cameras = cameras;
-    for (id, [left, right, gain], step) in voices {
+    for &(id, [left, right, gain], step) in &voices {
         let Some(c) = mixer.channels.get_mut(&id) else {
             continue;
         };
@@ -668,6 +722,7 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
             c.position += step;
         }
     }
+    mixer.voices = voices;
     // Limit the whole buffer together, preserving waveform and stereo balance
     // instead of flattening each overloaded sample; release over 200 ms
     // (OpenAL Soft's output limiter, `ALC_OUTPUT_LIMITER_SOFT`, releases
@@ -801,6 +856,32 @@ fn cards_changed(seen: Option<&str>, cards: Option<&str>) -> bool {
         _ => true,
     }
 }
+/// How many times the audio callback looks at a busy mixer before it gives up on this buffer: a
+/// few microseconds, far less than a buffer's length.
+#[cfg(feature = "audio")]
+const CALLBACK_SPINS: u32 = 64;
+/// The mixer for one callback, without ever sleeping: the game thread holds the lock only for a
+/// moment, but a callback that waits on a lower-priority thread misses its deadline (a click or a
+/// dropout, worst on a phone's little cores). A lock poisoned by a panic is still taken.
+#[cfg(feature = "audio")]
+fn lock_for_callback(mixer: &Mutex<Mixer>) -> Option<std::sync::MutexGuard<'_, Mixer>> {
+    use std::sync::TryLockError;
+    for _ in 0..CALLBACK_SPINS {
+        match mixer.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+    None
+}
+/// Whether a stream error means the stream is dead and the output must be opened again. On
+/// Android every error AAudio reports through its error callback is final for that stream (the
+/// device went away, the audio service restarted, the route changed), not only a disconnection.
+#[cfg(feature = "audio")]
+fn stream_is_lost(e: &cpal::StreamError) -> bool {
+    cfg!(target_os = "android") || matches!(e, cpal::StreamError::DeviceNotAvailable)
+}
 #[cfg(feature = "audio")]
 fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: &cpal::Device,
@@ -809,15 +890,36 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
 ) -> Result<cpal::Stream> {
     let rate = config.sample_rate().0;
     let channels = config.channels() as usize;
-    let mut scratch = Vec::new();
+    // Room for any buffer the system asks for, so the callback does not allocate.
+    let mut scratch: Vec<f32> = Vec::with_capacity(16 * 1024);
     let on_error = mixer.clone();
+    let mut panicked = false;
     let stream = device.build_output_stream(
         &config.config(),
         move |data: &mut [T], _| {
             scratch.resize(data.len(), 0.0f32);
-            if let Ok(mut m) = mixer.lock() {
-                mix(&mut m, &mut scratch, channels, rate);
-            } else {
+            let mixed = match lock_for_callback(&mixer) {
+                Some(mut m) => {
+                    // A panic must not unwind into the audio driver (that aborts the game):
+                    // the buffer is silent, the sources are dropped and the mixer is usable again.
+                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        mix(&mut m, &mut scratch, channels, rate);
+                    }))
+                    .is_ok();
+                    if !ok {
+                        m.channels.clear();
+                        drop(m);
+                        mixer.clear_poison();
+                        if !panicked {
+                            panicked = true;
+                            log::error!("Horizon: the audio mixer panicked; sounds were dropped");
+                        }
+                    }
+                    ok
+                }
+                None => false,
+            };
+            if !mixed {
                 scratch.fill(0.0);
             }
             for (out, s) in data.iter_mut().zip(&scratch) {
@@ -826,9 +928,8 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
         },
         move |e| {
             log::warn!("Horizon: audio stream error: {e}");
-            if matches!(e, cpal::StreamError::DeviceNotAvailable)
-                && let Ok(mut m) = on_error.lock()
-            {
+            if stream_is_lost(&e) {
+                let mut m = on_error.lock().unwrap_or_else(|p| p.into_inner());
                 m.device_lost = true;
             }
         },
@@ -951,6 +1052,10 @@ impl Audio {
             device_probe_started: std::time::Instant::now(),
             #[cfg(feature = "audio")]
             device_probe: None,
+            #[cfg(feature = "audio")]
+            reopen_at: None,
+            #[cfg(feature = "audio")]
+            reopen_delay: std::time::Duration::ZERO,
         }
     }
     #[cfg(not(feature = "audio"))]
@@ -1113,6 +1218,10 @@ impl Audio {
             device_probe_started: std::time::Instant::now(),
             #[cfg(feature = "audio")]
             device_probe: None,
+            #[cfg(feature = "audio")]
+            reopen_at: None,
+            #[cfg(feature = "audio")]
+            reopen_delay: std::time::Duration::ZERO,
         }
     }
     /// Sync the volume options, refreshing the categories that changed
@@ -1230,12 +1339,34 @@ impl Audio {
     pub fn tick(&mut self, paused: bool, ctx: &TickContext) {
         #[cfg(feature = "audio")]
         {
-            if self.should_change_device() {
+            // A reopen that failed (the audio service restarting, a device still settling after
+            // a route change) is tried again with a growing wait, not given up on: nothing else
+            // would ever notice, and the game would stay silent.
+            let retrying = self
+                .reopen_at
+                .is_some_and(|at| std::time::Instant::now() >= at);
+            if self.should_change_device() || retrying {
                 // SoundEngine.reload: stop every sound, open the output again.
-                self.stop_all();
+                if !retrying {
+                    self.stop_all();
+                }
                 let device = self.device_name.clone();
-                if let Err(e) = self.set_device(&device) {
-                    log::warn!("Horizon: could not reopen the audio output: {e}");
+                match self.set_device(&device) {
+                    Ok(()) => {
+                        self.reopen_at = None;
+                        self.reopen_delay = std::time::Duration::ZERO;
+                    }
+                    Err(e) => {
+                        let delay = (self.reopen_delay * 2).clamp(
+                            std::time::Duration::from_secs(1),
+                            std::time::Duration::from_secs(8),
+                        );
+                        self.reopen_delay = delay;
+                        self.reopen_at = Some(std::time::Instant::now() + delay);
+                        log::warn!(
+                            "Horizon: could not reopen the audio output: {e} (trying again in {delay:?})"
+                        );
+                    }
                 }
             }
         }
@@ -1263,7 +1394,11 @@ impl Audio {
         self.stop_all();
         self.engine.registry = SoundRegistry::load(root);
         self.backend.root = root.to_owned();
-        let mut cache = self.backend.cache.lock().unwrap();
+        let mut cache = self
+            .backend
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         cache.entries.clear();
         cache.bytes = 0;
     }
@@ -1913,5 +2048,71 @@ mod tests {
         // The same cards list the same devices; a card added or removed does not.
         assert!(!cards_changed(Some("0 [PCH ]"), Some("0 [PCH ]")));
         assert!(cards_changed(Some("0 [PCH ]"), Some("0 [PCH ]\n 1 [USB ]")));
+    }
+    fn test_channel(state: State) -> Channel {
+        Channel {
+            samples: None,
+            position: 0.0,
+            state,
+            gain: 1.0,
+            pitch: 1.0,
+            linear: None,
+            looping: false,
+            at: [0.0; 3],
+            relative: false,
+            owner: 0,
+            world: 0,
+            started: None,
+        }
+    }
+
+    #[test]
+    fn only_a_channel_still_waiting_for_its_samples_is_worth_decoding() {
+        let mixer = Mutex::new(Mixer::default());
+        {
+            let mut m = mixer.lock().unwrap();
+            m.channels.insert(1, test_channel(State::Initial));
+            m.channels.insert(2, test_channel(State::Stopped));
+            m.channels.insert(3, test_channel(State::Playing));
+        }
+        assert!(wanted(&mixer, 1));
+        assert!(!wanted(&mixer, 2), "stopped while queued");
+        assert!(!wanted(&mixer, 3), "already has its samples");
+        assert!(!wanted(&mixer, 4), "destroyed while queued");
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn the_callback_never_waits_on_a_busy_mixer_and_survives_a_poisoned_one() {
+        let mixer = Arc::new(Mutex::new(Mixer::default()));
+        {
+            let held = mixer.lock().unwrap();
+            assert!(lock_for_callback(&mixer).is_none(), "gives up, silence");
+            drop(held);
+        }
+        assert!(lock_for_callback(&mixer).is_some());
+        let poisoner = mixer.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison the mixer");
+        })
+        .join();
+        assert!(mixer.is_poisoned());
+        assert!(lock_for_callback(&mixer).is_some(), "still mixes");
+    }
+
+    #[test]
+    fn mixing_keeps_its_scratch_buffer_between_callbacks() {
+        let mut mixer = Mixer::default();
+        let mut c = test_channel(State::Playing);
+        c.samples = Some((Arc::new(vec![0.5; 4096]), 48_000));
+        mixer.channels.insert(1, c);
+        let mut out = vec![0.0f32; 256];
+        mix(&mut mixer, &mut out, 2, 48_000);
+        assert!(out.iter().any(|s| *s != 0.0), "the sound is heard");
+        let capacity = mixer.voices.capacity();
+        assert!(capacity >= 1);
+        mix(&mut mixer, &mut out, 2, 48_000);
+        assert_eq!(mixer.voices.capacity(), capacity);
     }
 }
