@@ -123,7 +123,13 @@ jobs:
           python3 tools/check_public_tree.py
           python3 -m unittest discover -s tests -p 'test_android_release_audit.py'
       - name: Prepare private engine inputs from official downloads
-        run: python3 tools/android_prepare.py --java-home "$JAVA_HOME"
+        shell: bash
+        run: |
+          set +e
+          python3 tools/android_prepare.py --java-home "$JAVA_HOME" 2>&1 | tee prep.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" != "0" ]; then echo "::error title=prepare-failed::$(tail -c 3000 prep.log | tr '\n' '|' | sed 's/%/%25/g')"; fi
+          exit $rc
       - name: Build optimized public dev APK
         env:
           ABI: ${{ matrix.abi }}
